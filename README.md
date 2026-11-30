@@ -129,6 +129,7 @@ Siehe `.env.example`. Wichtigste Werte:
 | `LINUX_HOST_SILENT_CHECK` / `LINUX_HOST_SILENT_MIN_BASELINE` | `true` / `10` | verstummte Hosts melden (Vorfenster ≥ N Docs, aktuell 0) |
 | `LINUX_HOST_FIELD` / `LINUX_MESSAGE_FIELD` | `host.hostname` / `message` | Felder der Filebeat-Docs |
 | `ANTHROPIC_API_KEY` | – | optional; ohne → rein regelbasiert |
+| `ANTHROPIC_API_KEY_2` | – | optional; Ausweich-Schlüssel: scheitert der erste an Guthaben/Abrechnung (400 „credit balance“, 401, 403), wird derselbe Aufruf damit wiederholt und der erste ruht 10 min. Allein gesetzt = der einzige |
 | `LLM_INCLUDE_SAMPLES` / `LLM_SAMPLE_SIZE` / `LLM_SAMPLE_FIELD` | `true` / `5` / leer | Beispielzeilen der jüngsten Fehler für den LLM. Leer = Template-Feld (`ES_MESSAGE_FIELD`, ohne eingesetzte Werte); `message` = gerenderte Zeilen (nach `SCRUB_PII` bleiben Namen/IDs drin und gehen an Anthropic) |
 | `ANTHROPIC_MODEL` | `claude-haiku-4-5-20251001` | günstiges Monitoring-Modell |
 | `LLM_OUTAGE_NOTICE_HOURS` | `24` | Abstand der Discord-**Warnung**, solange der LLM-Aufruf scheitert (leeres Guthaben, abgelehnter Schlüssel, Drosselung). Der Zyklus läuft dabei regelbasiert weiter, und die tägliche „alles in Ordnung"-Meldung bleibt aus — sie würde behaupten, es habe jemand nachgesehen. Vor jeder fälligen Warnung prüft ein 1-Token-Probeaufruf, ob der Bewerter wieder läuft — dann endet der Ausfall mit Entwarnung statt erneuter Warnung (auch ohne Regel-Alarm). `0` = jeden Zyklus warnen |
@@ -185,6 +186,7 @@ Eine fertige `.env` liegt bei (`HTTP_PORT=8080`, **`DRY_RUN=true`** für sichere
 ```ini
 DISCORD_WEBHOOK_URL=https://discord.com/api/webhooks/…   # und/oder SMTP_*
 # ANTHROPIC_API_KEY=sk-ant-…   # optional; ohne -> rein regelbasiert
+# ANTHROPIC_API_KEY_2=sk-ant-… # optional; Ausweich bei leerem Guthaben des ersten
 ```
 1. **Beobachten (kein Versand):** so wie geliefert starten und Logs prüfen:
    ```bash

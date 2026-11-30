@@ -228,6 +228,9 @@ class Config:
 
     # --- LLM (Anthropic) ---
     anthropic_api_key: "str | None" = field(default_factory=lambda: _str("ANTHROPIC_API_KEY"))
+    # Ausweich-Schlüssel: springt ein, wenn der erste kein Guthaben mehr hat oder abgelehnt wird
+    # (analyzer._call_llm). Allein gesetzt ist er der einzige.
+    anthropic_api_key_2: "str | None" = field(default_factory=lambda: _str("ANTHROPIC_API_KEY_2"))
     model: str = field(default_factory=lambda: _str("ANTHROPIC_MODEL", "claude-haiku-4-5-20251001"))
     max_tokens: int = field(default_factory=lambda: _int("ANTHROPIC_MAX_TOKENS", 1024))
     llm_max_calls_per_day: int = field(default_factory=lambda: _int("LLM_MAX_CALLS_PER_DAY", 50))   # Budget (11)
@@ -378,3 +381,14 @@ def load_targets() -> "list[Config]":
         out.append(Config().with_overrides(defaults).with_overrides(t))
     return out
 
+
+
+def llm_keys(cfg) -> list:
+    """Gesetzte Anthropic-Schlüssel in Reihenfolge (ANTHROPIC_API_KEY, dann ANTHROPIC_API_KEY_2), ohne
+    Leere und Doppelte. Leer = kein LLM, rein regelbasiert."""
+    keys = []
+    for k in (getattr(cfg, "anthropic_api_key", None), getattr(cfg, "anthropic_api_key_2", None)):
+        k = (k or "").strip()
+        if k and k not in keys:
+            keys.append(k)
+    return keys

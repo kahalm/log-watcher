@@ -12,7 +12,7 @@ from datetime import date, datetime, timedelta, timezone
 import requests
 
 from . import __version__
-from .config import Config, load_targets
+from .config import Config, load_targets, llm_keys
 from .es_client import ESClient, ESError
 from . import rules, analyzer, notifier, state, health, alerts, scrub, httpserver, digest, discord_notify, security, linux
 from . import fingerprint as fp
@@ -249,8 +249,8 @@ def assess_cached(cfg: Config, es: ESClient, st: dict, sig: str, now: datetime,
     else:
         win = timedelta(hours=cfg.window_hours)
         day = now.strftime("%Y-%m-%d")
-        use_llm = bool(cfg.anthropic_api_key) and state.llm_calls_remaining(st, day, cfg.llm_max_calls_per_day) > 0
-        if cfg.anthropic_api_key and not use_llm:
+        use_llm = bool(llm_keys(cfg)) and state.llm_calls_remaining(st, day, cfg.llm_max_calls_per_day) > 0
+        if llm_keys(cfg) and not use_llm:
             log.warning("LLM-Tagesbudget (%s) erschöpft -> regelbasiert.", cfg.llm_max_calls_per_day)
         # Beispiel-Logzeilen nur holen, wenn der LLM wirklich läuft (Feature 14), dann redigieren (19).
         samples = []
@@ -516,7 +516,7 @@ def _probe_due_llm_outage(glob: Config, st: dict, now: datetime) -> None:
     sonst endet ein kurzer Aussetzer still. Misserfolg: Art/Grund auf den aktuellen Stand, die
     Warnung geht wie bisher raus. Nur mit Schlüssel und nur, wenn eine Warnung fällig ist —
     höchstens ein 1-Token-Aufruf je Warnabstand."""
-    if not glob.anthropic_api_key:
+    if not llm_keys(glob):
         return
     if not state.llm_outage_needs_notice(st, now.timestamp(), glob.llm_outage_notice_hours * 3600):
         return
@@ -561,8 +561,8 @@ def _maybe_llm_outage_warning(glob: Config, st: dict, now: datetime) -> None:
     assert outage is not None  # llm_outage_needs_notice hat es schon geprueft
 
     todo = {
-        "guthaben": "Guthaben aufladen (Anthropic Console → Plans & Billing).",
-        "schluessel": "ANTHROPIC_API_KEY im Stack ersetzen.",
+        "guthaben": "Guthaben aufladen (Anthropic Console → Plans & Billing) oder ANTHROPIC_API_KEY_2 als Ausweich setzen.",
+        "schluessel": "ANTHROPIC_API_KEY (bzw. ANTHROPIC_API_KEY_2) im Stack ersetzen.",
         "drosselung": "Meist von selbst vorbei — haelt es an, Intervall oder Modell pruefen.",
     }.get(outage.get("kind"), "Log des Waechters ansehen: `docker logs log-watcher`.")
 

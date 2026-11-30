@@ -9,6 +9,8 @@ from __future__ import annotations
 import json
 import logging
 
+from . import config
+
 log = logging.getLogger("log-watcher")
 
 # Obergrenze fuer einen LLM-Aufruf. Er laeuft synchron in der einzigen Schleife: mit den
@@ -127,14 +129,70 @@ def classify_llm_error(exc: BaseException) -> tuple[str, str]:
     return "sonstiges", text.strip().splitlines()[0][:200] if text.strip() else exc.__class__.__name__
 
 
-def _client(cfg):
+def _client(cfg, api_key=None):
     """Anthropic-Client mit den begrenzten Zeiten (LLM_TIMEOUT_SECONDS/…_CONNECT_…)."""
     import anthropic  # lazy: nur nötig wenn LLM wirklich verwendet wird
 
     # anthropic.Timeout, NICHT httpx.Timeout: SDK 1.x lehnt httpx-Objekte mit TypeError ab.
     timeout = anthropic.Timeout(LLM_TIMEOUT_SECONDS, connect=LLM_CONNECT_TIMEOUT_SECONDS)
-    return anthropic.Anthropic(api_key=cfg.anthropic_api_key,
+    return anthropic.Anthropic(api_key=api_key if api_key is not None else cfg.anthropic_api_key,
                                timeout=timeout, max_retries=LLM_MAX_RETRIES)
+
+
+# Zweiter Schlüssel (ANTHROPIC_API_KEY_2): scheitert ein Schlüssel an Guthaben oder Abrechnung, ruht er
+# so lange, und jeder Aufruf geht in der Zeit direkt an den anderen. Gemerkt je Schlüssel-Fingerabdruck
+# (nie der Schlüssel selbst), prozessweit — alle Targets teilen sich dieselben Schlüssel.
+KEY_COOLDOWN_SECONDS = 600
+_key_empty_until: dict = {}
+
+
+def _fingerprint(key: str) -> str:
+    import hashlib
+    return hashlib.sha256(key.encode("utf-8")).hexdigest()[:16]
+
+
+def _reset_key_state() -> None:
+    """Nur für Tests: gemerkte leere Schlüssel vergessen."""
+    _key_empty_until.clear()
+
+
+def _switches_key(exc: BaseException) -> bool:
+    """Lohnt der andere Schlüssel? Leeres Guthaben, abgelehnter Schlüssel (401) oder 403 (permission/billing)."""
+    kind, _ = classify_llm_error(exc)
+    if kind in ("guthaben", "schluessel"):
+        return True
+    status_cls = _sdk_error_class("APIStatusError")
+    status = getattr(exc, "status_code", None) if status_cls and isinstance(exc, status_cls) else None
+    return status in (402, 403)
+
+
+def _call_llm(cfg, **kwargs):
+    """messages.create mit Schlüssel 1, bei Guthaben-/Abrechnungsfehler derselbe Aufruf mit Schlüssel 2.
+
+    Reihenfolge: nicht ruhende Schlüssel zuerst, ruhende zuletzt (vielleicht wurde aufgeladen). Der
+    Fehler des letzten Schlüssels — und jeder andere Fehler — geht unverändert an den Aufrufer."""
+    import time
+    keys = config.llm_keys(cfg)
+    if not keys:
+        raise RuntimeError("kein ANTHROPIC_API_KEY gesetzt")
+    now = time.time()
+    order = sorted(range(len(keys)), key=lambda i: (_key_empty_until.get(_fingerprint(keys[i]), 0) > now, i))
+    for pos, i in enumerate(order):
+        key = keys[i]
+        try:
+            msg = _client(cfg, key).messages.create(**kwargs)
+        except Exception as e:  # noqa: BLE001
+            if not _switches_key(e):
+                raise
+            _key_empty_until[_fingerprint(key)] = time.time() + KEY_COOLDOWN_SECONDS
+            if pos + 1 >= len(order):
+                raise
+            log.warning("Anthropic-Schlüssel %d abgelehnt (%s) — weiter mit Schlüssel %d, Schlüssel %d ruht %d min.",
+                        i + 1, classify_llm_error(e)[0], order[pos + 1] + 1, i + 1, KEY_COOLDOWN_SECONDS // 60)
+            continue
+        _key_empty_until.pop(_fingerprint(key), None)
+        return msg
+    raise RuntimeError("unreachable")  # pragma: no cover
 
 
 def probe(cfg) -> "tuple[bool, str | None, str | None]":
@@ -145,8 +203,7 @@ def probe(cfg) -> "tuple[bool, str | None, str | None]":
     wieder da war. Bewusst messages.create statt count_tokens: das Zählen kostet nichts und
     scheitert deshalb auch nicht an leerem Guthaben."""
     try:
-        _client(cfg).messages.create(model=cfg.model, max_tokens=1,
-                                     messages=[{"role": "user", "content": "ping"}])
+        _call_llm(cfg, model=cfg.model, max_tokens=1, messages=[{"role": "user", "content": "ping"}])
     except Exception as e:  # noqa: BLE001
         kind, reason = classify_llm_error(e)
         log.warning("LLM-Probe gescheitert (%s): %s", kind, reason)
@@ -161,7 +218,7 @@ def assess(cfg, current, baseline, signals, samples=None, use_llm=None) -> dict:
     regelbasiert). samples: bereits redigierte Beispiel-Logzeilen (Feature 14).
     """
     if use_llm is None:
-        use_llm = bool(cfg.anthropic_api_key)
+        use_llm = bool(config.llm_keys(cfg))
 
     if not use_llm:
         # Hybrid degradiert sauber: ohne LLM (kein Key / Budget erschöpft) regelbasiert melden.
@@ -177,9 +234,9 @@ def assess(cfg, current, baseline, signals, samples=None, use_llm=None) -> dict:
         "sample_log_lines": samples or [],
     }
 
-    client = _client(cfg)
     try:
-        msg = client.messages.create(
+        msg = _call_llm(
+            cfg,
             model=cfg.model,
             max_tokens=cfg.max_tokens,
             system=_SYSTEM,
