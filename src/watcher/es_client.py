@@ -42,6 +42,9 @@ def _write_error(what: str, e: "requests.RequestException") -> ESError:
 class ESClient:
     def __init__(self, cfg):
         self.cfg = cfg
+        # Grund, wenn eine Teilprüfung wegen eines Feldfehlers (400) nur ein leeres Ergebnis lieferte; der
+        # Aufrufer setzt ihn vor jeder Prüfung zurück (main.collect_signals).
+        self.field_error: "str | None" = None
 
     def _headers(self) -> dict:
         h = {"Content-Type": "application/json"}
@@ -186,6 +189,7 @@ class ESClient:
             if not _field_fallback_ok(e):
                 raise
             log.warning("per_index_counts reduziert (Feld nicht aggregierbar?): %s", e)
+            self.field_error = f"ES HTTP {e.status}"
             return {}
         buckets = resp.get("aggregations", {}).get("by_index", {}).get("buckets", [])
         return {b["key"]: b["doc_count"] for b in buckets}
@@ -265,6 +269,7 @@ class ESClient:
             if not _field_fallback_ok(e):
                 raise
             log.warning("security_window reduziert (Feld nicht aggregierbar?): %s", e)
+            self.field_error = f"ES HTTP {e.status}"
             return {"total_requests": 0, "suspicious": {"count": 0, "paths": {}, "ips": {}}, "by_ip": {}}
         return self._parse_security(resp)
 
@@ -364,6 +369,7 @@ class ESClient:
             if not _field_fallback_ok(e):
                 raise
             log.warning("linux_window reduziert (Index/Feld fehlt?): %s", e)
+            self.field_error = f"ES HTTP {e.status}"
             return {"hosts": {}, "baseline_hosts": {}}
         return self._parse_linux(resp, base)
 

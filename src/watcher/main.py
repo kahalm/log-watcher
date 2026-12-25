@@ -166,8 +166,27 @@ def _notify(glob: Config, label: str, text: str = "", *, payload=None, mail=None
     return sent
 
 
+# Teilprüfungen neben der Hauptabfrage: Kennung im State -> Name in Log und Tagesbericht.
+_CHECK_LABELS = {"index_silence": "Index-Stille", "heartbeat": "Heartbeat", "security": "Security", "linux": "Linux"}
+
+
+def _run_check(check: str, es: ESClient, evaluate, failed, log_prefix: str) -> list:
+    """Eine Teilprüfung: ihre Signale, oder [] und ein Eintrag in `failed` ({Prüfung: Grund}), wenn sie nicht
+    prüfen konnte — auch dann, wenn die Abfrage wegen eines Feldfehlers nur ein leeres Ergebnis liefert."""
+    es.field_error = None
+    try:
+        signals = evaluate()
+        reason = es.field_error
+    except ESError as e:
+        log.warning("%s%s-Prüfung übersprungen: %s", log_prefix, _CHECK_LABELS[check], e)
+        signals, reason = [], _cycle_failure_reason(e)
+    if reason and failed is not None:
+        failed[check] = reason
+    return signals
+
+
 def collect_signals(cfg: Config, es: ESClient, now: datetime, known_fingerprints=None,
-                    log_prefix: str = ""):
+                    log_prefix: str = "", failed: "dict | None" = None):
     """Alle Signale für das Fenster bis `now` — gemeinsam für run_cycle und replay.
 
     Aggregate (+ PII-Scrub der Templates), Regel-Gate, Index-Stille, Heartbeats, Security,
@@ -175,7 +194,7 @@ def collect_signals(cfg: Config, es: ESClient, now: datetime, known_fingerprints
     (REPLAY) genauso wie der Echtbetrieb. known_fingerprints=None: zustandslos (Replay).
     Liefert (current, baseline, signals); die Signal-Details sind noch ROH (die Signatur wird
     vor dem Redigieren gebildet). Ein ESError der Aggregate fliegt durch, die Zusatzprüfungen
-    werden einzeln mit Warnung übersprungen.
+    werden einzeln mit Warnung übersprungen und in `failed` ({Prüfung: Grund}) vermerkt.
     """
     win = timedelta(hours=cfg.window_hours)
     base_start, base_end = _baseline_window(cfg, now, win)
@@ -194,39 +213,29 @@ def collect_signals(cfg: Config, es: ESClient, now: datetime, known_fingerprints
     # bei bursty, aktivitätsgetriebenen Indizes (z.B. crawler-logs hat normale Leerlaufphasen).
     if cfg.ingestion_drop_check and cfg.index_silent_window_hours > 0:
         isw = timedelta(hours=cfg.index_silent_window_hours)
-        try:
-            cur_idx = es.per_index_counts(_iso(now - isw), _iso(now))
-            base_idx = es.per_index_counts(_iso(now - 2 * isw), _iso(now - isw))
-            signals += rules.evaluate_index_silence(cur_idx, base_idx, cfg, cfg.index_silent_window_hours)
-        except ESError as e:
-            log.warning("%sIndex-Stille-Prüfung übersprungen: %s", log_prefix, e)
+        signals += _run_check("index_silence", es, lambda: rules.evaluate_index_silence(
+            es.per_index_counts(_iso(now - isw), _iso(now)),
+            es.per_index_counts(_iso(now - 2 * isw), _iso(now - isw)),
+            cfg, cfg.index_silent_window_hours), failed, log_prefix)
 
     # Heartbeat-Überwachung: fehlt das Lebenszeichen eines Dienstes → vermutlich tot. Greift
     # pro Dienst (genauer als die Index-Stille) und macht „Stille" verlässlich auswertbar,
     # da gesunde Dienste alle 60 s einen Heartbeat schreiben.
     if cfg.heartbeat_max_staleness_minutes > 0 and cfg.heartbeat_checks:
-        try:
-            signals += rules.evaluate_heartbeats(_heartbeat_counts(cfg, es, now), cfg)
-        except ESError as e:
-            log.warning("%sHeartbeat-Prüfung übersprungen: %s", log_prefix, e)
+        signals += _run_check("heartbeat", es, lambda: rules.evaluate_heartbeats(
+            _heartbeat_counts(cfg, es, now), cfg), failed, log_prefix)
 
     # Security-Heuristik: systematisches API-Abklopfen (Scanner-Pfade, Pfad-Enumeration,
     # Auth-Brute-Force) über die HTTP-Zugriffslogs desselben Fensters erkennen.
     if cfg.security_check:
-        try:
-            sec = es.security_window(_iso(now - win), _iso(now))
-            signals += security.evaluate_security(sec, cfg)
-        except ESError as e:
-            log.warning("%sSecurity-Prüfung übersprungen: %s", log_prefix, e)
+        signals += _run_check("security", es, lambda: security.evaluate_security(
+            es.security_window(_iso(now - win), _iso(now)), cfg), failed, log_prefix)
 
     # Linux-System-Heuristik: SSH-Brute-Force, OOM, Disk-Fehler, Unit-Failures und
     # verstummte Hosts über die Filebeat-/journald-Logs (eigene Indizes).
     if cfg.linux_check and cfg.linux_indices:
-        try:
-            lin = es.linux_window(_iso(now - win), _iso(now), _iso(now - 2 * win))
-            signals += linux.evaluate_linux(lin, cfg)
-        except ESError as e:
-            log.warning("%sLinux-Prüfung übersprungen: %s", log_prefix, e)
+        signals += _run_check("linux", es, lambda: linux.evaluate_linux(
+            es.linux_window(_iso(now - win), _iso(now), _iso(now - 2 * win)), cfg), failed, log_prefix)
 
     return current, baseline, signals
 
@@ -328,7 +337,10 @@ def run_cycle(cfg: Config, es: ESClient, now: datetime) -> dict:
     """Ein Zyklus für ein Target. Liefert die Zusammenfassung für den Zyklus-Status (S5-017):
     {result: quiet|suppressed|not_anomalous|alerted|undelivered, signals: [kind…], window_total}."""
     st = state.load_state(cfg.state_file)
-    current, baseline, signals = collect_signals(cfg, es, now, state.known_fingerprints(st, cfg.name))
+    failed_checks: dict = {}
+    current, baseline, signals = collect_signals(cfg, es, now, state.known_fingerprints(st, cfg.name),
+                                                 failed=failed_checks)
+    state.record_check_results(st, cfg.name, failed_checks, now.timestamp())   # gespeichert wird unten auf jedem Weg
     log.info("Fenster: total=%s levels=%s | Baseline(%s): total=%s",
              current["total"], current["levels"], cfg.baseline_mode, baseline["total"])
     now_ts = now.timestamp()
@@ -728,6 +740,57 @@ def _maybe_cycle_outage_warning(glob: Config, targets, st: dict, now: datetime) 
     state.save_state(glob.state_file, st)
 
 
+_KEY_REASONS = {"guthaben": "Guthaben erschöpft", "schluessel": "Schlüssel abgelehnt"}
+
+
+def _failed_keys(glob: Config, st: dict, now: datetime) -> dict:
+    """Ausgefallene Schlüssel, während ein anderer einspringt. Vor der Meldung wird jeder einmal nachgeprüft
+    (1-Token-Aufruf), sonst meldete der Bericht einen längst ersetzten Schlüssel."""
+    count = len(llm_keys(glob))
+    if count < 2 or state.llm_outage(st) is not None:   # keiner springt ein: dafür gibt es die Ausfall-Warnung
+        return {}
+    for number in state.key_outages(st):
+        if int(number) <= count:
+            analyzer.probe_key(glob, int(number))
+    state.record_key_results(st, analyzer.key_results(glob), now.timestamp())
+    return {n: o for n, o in state.key_outages(st).items() if int(n) <= count}
+
+
+def _maybe_gap_report(glob: Config, targets, st: dict, now: datetime) -> None:
+    """Tagesbericht über Lücken, höchstens einmal am Tag ab ALLISWELL_HOUR_UTC: Teilprüfungen, die mehrfach in
+    Folge nicht liefen, und ein ausgefallener Anthropic-Schlüssel, für den ein anderer einspringt. Nennt nie
+    Schlüssel oder ES-Adressen."""
+    known_keys = state.key_outages(st)
+    state.record_key_results(st, analyzer.key_results(glob), now.timestamp())
+    if state.key_outages(st) != known_keys:
+        state.save_state(glob.state_file, st)
+    if now.hour < glob.alliswell_hour or st.get("last_gap_report") == now.date().isoformat():
+        return
+
+    lines = []
+    for cfg in targets:
+        for check, outage in state.check_outages(st, cfg.name).items():
+            if outage["cycles"] >= _OUTAGE_MIN_CYCLES:
+                reason = discord_notify.escape_markdown(str(outage["reason"])[:200])
+                lines.append(f"> **{_names_md([cfg.name])}**: {_CHECK_LABELS.get(check, check)}-Prüfung läuft nicht "
+                             f"({_outage_age(outage, now)}): {reason}")
+    for number, outage in sorted(_failed_keys(glob, st, now).items()):
+        name = "ANTHROPIC_API_KEY" if number == "1" else f"ANTHROPIC_API_KEY_{number}"
+        lines.append(f"> `{name}` ausgefallen ({_outage_age(outage, now)}): "
+                     f"{_KEY_REASONS.get(outage['kind'], 'kein Zugriff')} — die Bewertung läuft über den anderen Schlüssel.")
+    if not lines:
+        state.save_state(glob.state_file, st)
+        return
+    msg = "⚠️ **Tagesbericht: nicht alles läuft.**\n" + "\n".join(lines)
+    if any("-Prüfung läuft nicht" in line for line in lines):
+        msg += ("\n\nDie übrigen Prüfungen laufen weiter; die Alles-in-Ordnung-Meldung bleibt aus, solange eine "
+                "Prüfung fehlt.\n→ Leserechte und Felder in Elasticsearch prüfen, dann `docker logs log-watcher`.")
+    if _notify(glob, "Lücken-Bericht", msg, mail=("[log-watcher] Tagesbericht: nicht alles läuft", msg, None),
+               dry_level=logging.WARNING):
+        st["last_gap_report"] = now.date().isoformat()
+    state.save_state(glob.state_file, st)
+
+
 def _maybe_alliswell(glob: Config, targets, st: dict, now: datetime) -> None:
     if not glob.alliswell_enabled or not glob.discord_webhook_url:
         return
@@ -754,6 +817,11 @@ def _maybe_alliswell(glob: Config, targets, st: dict, now: datetime) -> None:
     blind = _blind_targets(st, targets, now.timestamp() - 86400)
     if blind:
         log.info("All-is-well unterdrueckt: nicht geprueft: %s", blind)
+        return
+    # Dasselbe, wenn nur eine Teilprüfung ausfällt; genannt wird sie in _maybe_gap_report.
+    partial = {cfg.name: sorted(o) for cfg in targets if (o := state.check_outages(st, cfg.name))}
+    if partial:
+        log.info("All-is-well unterdrueckt: Teilpruefungen ausgefallen: %s", partial)
         return
     msg = f"🕗 Zwei Uhr und alles in Ordnung!\n> {_ALLISWELL_QUOTE}\n\n✅ Keine Auffälligkeiten in den letzten 24 h."
     # Tagesmarker nur nach Zustellung: scheitert Discord um 08:00 kurz, versucht es der nächste
@@ -855,6 +923,7 @@ def main() -> int:
             _maybe_digest(glob, clients, shared_st, cycle_now)
             _maybe_llm_outage_warning(glob, shared_st, cycle_now)
             _maybe_cycle_outage_warning(glob, [cfg for cfg, _ in clients], shared_st, cycle_now)
+            _maybe_gap_report(glob, [cfg for cfg, _ in clients], shared_st, cycle_now)
             _maybe_alliswell(glob, [cfg for cfg, _ in clients], shared_st, cycle_now)
         except Exception:
             log.exception("Digest/All-is-well fehlgeschlagen")

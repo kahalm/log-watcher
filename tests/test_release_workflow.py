@@ -210,3 +210,28 @@ def test_guard_rejects_non_semver_tag(repo):
     rc, output = _run_guard(repo, "vorher-umbau")
     assert rc != 0
     assert "release=true" not in output
+
+
+# --- Alle Workflows: Rechte je Job, Actions per Commit-SHA, wöchentliche Lückenprüfung ---------
+
+def test_actions_are_pinned_and_rights_are_per_job():
+    pins = {}
+    for path in sorted(WORKFLOW.parent.glob("*.yml")):
+        text = path.read_text(encoding="utf-8")
+        wf = yaml.safe_load(text)
+        assert wf.get("permissions") == {}, path.name
+        assert all("permissions" in job for job in wf["jobs"].values()), path.name
+        for use, rest in re.findall(r"^\s*(?:- )?uses:\s*(\S+)(.*)$", text, re.M):
+            m = re.fullmatch(r"([^@]+)@([0-9a-f]{40})", use)
+            assert m and re.search(r"# v\d+\.\d+\.\d+", rest), f"{path.name}: {use}"
+            assert pins.setdefault(m[1], m[2]) == m[2], f"{path.name}: {m[1]} mit zweitem SHA"
+    assert pins
+
+
+def test_weekly_audit_checks_the_runtime_requirements_read_only():
+    with open(WORKFLOW.parent / "audit.yml", encoding="utf-8") as f:
+        wf = yaml.safe_load(f)
+    assert wf[True]["schedule"]
+    (job,) = wf["jobs"].values()
+    assert job["permissions"] == {"contents": "read"}
+    assert "pip-audit -r requirements.txt" in _runs(job)

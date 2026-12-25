@@ -246,6 +246,48 @@ def last_cycle_ok(state: dict, target: str) -> "float | None":
     return v if isinstance(v, (int, float)) else None
 
 
+# --- Teilprüfungen je Target (Security, Linux, Heartbeat, Index-Stille) ---
+def record_check_results(state: dict, target: str, failed: dict, now: float) -> dict:
+    """Merkt die im Zyklus ausgefallenen Teilprüfungen ({Prüfung: Grund}); was wieder läuft, fällt heraus."""
+    t = _target(state, target)
+    old = check_outages(state, target)
+    outages = {}
+    for check, reason in failed.items():
+        prev = old.get(check) or {"since": now, "cycles": 0}
+        outages[check] = {**prev, "reason": reason, "cycles": prev["cycles"] + 1}
+    t.pop("check_outages", None)
+    if outages:
+        t["check_outages"] = outages
+    return state
+
+
+def check_outages(state: dict, target: str) -> dict:
+    """Die gerade ausgefallenen Teilprüfungen eines Targets: {Prüfung: {since, reason, cycles}}."""
+    outages = state.get("targets", {}).get(target, {}).get("check_outages")
+    return outages if isinstance(outages, dict) else {}
+
+
+# --- Einzelne Anthropic-Schlüssel (nur Nummer und Fehlerart, nie der Schlüssel) ---
+def record_key_results(state: dict, results: dict, now: float) -> dict:
+    """results: {Nummer: None (geht) | Fehlerart}. Schlüssel ohne Ergebnis behalten ihren Stand."""
+    outages = key_outages(state)
+    for number, kind in results.items():
+        if kind is None:
+            outages.pop(str(number), None)
+        else:
+            outages[str(number)] = {"since": outages.get(str(number), {}).get("since", now), "kind": kind}
+    state.pop("llm_key_outages", None)
+    if outages:
+        state["llm_key_outages"] = outages
+    return state
+
+
+def key_outages(state: dict) -> dict:
+    """Ausgefallene Schlüssel: {Nummer als Text: {since, kind}}."""
+    outages = state.get("llm_key_outages")
+    return dict(outages) if isinstance(outages, dict) else {}
+
+
 # --- LLM-Tagesbudget (Feature 11), global ---
 def llm_calls_remaining(state: dict, day: str, max_calls: int) -> int:
     b = state.get("llm_budget", {})

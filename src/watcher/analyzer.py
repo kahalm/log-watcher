@@ -144,6 +144,8 @@ def _client(cfg, api_key=None):
 # (nie der Schlüssel selbst), prozessweit — alle Targets teilen sich dieselben Schlüssel.
 KEY_COOLDOWN_SECONDS = 600
 _key_empty_until: dict = {}
+# Letztes Ergebnis je Schlüssel-Fingerabdruck: None = ging, sonst die Fehlerart (für den Tagesbericht).
+_key_result: dict = {}
 
 
 def _fingerprint(key: str) -> str:
@@ -154,6 +156,29 @@ def _fingerprint(key: str) -> str:
 def _reset_key_state() -> None:
     """Nur für Tests: gemerkte leere Schlüssel vergessen."""
     _key_empty_until.clear()
+    _key_result.clear()
+
+
+def key_results(cfg) -> dict:
+    """{Nummer: None (ging zuletzt) | Fehlerart} der Schlüssel, die in diesem Prozess schon benutzt wurden."""
+    prints = [_fingerprint(k) for k in config.llm_keys(cfg)]
+    return {i + 1: _key_result[p] for i, p in enumerate(prints) if p in _key_result}
+
+
+def probe_key(cfg, number: int) -> None:
+    """1-Token-Aufruf mit genau diesem Schlüssel; das Ergebnis steht danach in key_results.
+
+    Ein Fehler, der nichts über den Schlüssel sagt (Drosselung, Netz), lässt das letzte Ergebnis stehen."""
+    key = config.llm_keys(cfg)[number - 1]
+    try:
+        _client(cfg, key).messages.create(model=cfg.model, max_tokens=1,
+                                          messages=[{"role": "user", "content": "ping"}])
+    except Exception as e:  # noqa: BLE001
+        if _switches_key(e):
+            _key_result[_fingerprint(key)] = classify_llm_error(e)[0]
+        return
+    _key_empty_until.pop(_fingerprint(key), None)
+    _key_result[_fingerprint(key)] = None
 
 
 def _switches_key(exc: BaseException) -> bool:
@@ -185,12 +210,14 @@ def _call_llm(cfg, **kwargs):
             if not _switches_key(e):
                 raise
             _key_empty_until[_fingerprint(key)] = time.time() + KEY_COOLDOWN_SECONDS
+            _key_result[_fingerprint(key)] = classify_llm_error(e)[0]
             if pos + 1 >= len(order):
                 raise
             log.warning("Anthropic-Schlüssel %d abgelehnt (%s) — weiter mit Schlüssel %d, Schlüssel %d ruht %d min.",
                         i + 1, classify_llm_error(e)[0], order[pos + 1] + 1, i + 1, KEY_COOLDOWN_SECONDS // 60)
             continue
         _key_empty_until.pop(_fingerprint(key), None)
+        _key_result[_fingerprint(key)] = None
         return msg
     raise RuntimeError("unreachable")  # pragma: no cover
 
