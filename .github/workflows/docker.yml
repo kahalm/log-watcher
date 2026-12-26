@@ -16,16 +16,16 @@ permissions: {}
 jobs:
   # Test-Gate: ohne grüne Tests kein Image — auch nicht beim Release-Tag, dessen :latest
   # Watchtower nachts auf Prod ausrollt (test.yml läuft bei Tags nicht). Gleiche
-  # Python-Version wie das Image (Dockerfile: python:3.13-slim).
+  # Python-Version wie das Image (Dockerfile: python:3.15-slim).
   test:
     runs-on: ubuntu-latest
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
-      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: '3.13'
+          python-version: '3.15'
       - run: pip install -r requirements-dev.txt
       - run: PYTHONPATH=src pytest -q
 
@@ -36,7 +36,7 @@ jobs:
       contents: read
       packages: write
     steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           # volle Historie: der Release-Guard prüft, ob der markierte Commit auf main liegt
           fetch-depth: 0
@@ -63,7 +63,7 @@ jobs:
       - name: Build-Zeitstempel setzen
         run: echo "BUILD_TIME=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_ENV"
 
-      - uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4.6.0
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ${{ env.REGISTRY }}
           username: ${{ github.actor }}
