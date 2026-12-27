@@ -4,7 +4,9 @@ Wertet HTTP-Zugriffslogs (Requests mit http.response.status_code) eines Fensters
 und feuert deterministische Signale, wenn jemand die API scannt/probt:
 
 - suspicious_requests : Aufrufe auf bekannte Scanner-/Exploit-Pfade (.env, wp-admin,
-                        phpMyAdmin, /.git, Pfad-Traversal, .php gegen eine .NET-API …).
+                        phpMyAdmin, /.git, Pfad-Traversal, .php gegen eine .NET-API …), die
+                        NICHT mit 404 beantwortet wurden. Scans, die nur 404 bekommen, sind
+                        Alltag im Internet und stehen nur im Tagesbericht.
 - api_scan            : eine einzelne Quell-IP erzeugt viele 4xx über viele VERSCHIEDENE
                         Pfade -> Pfad-Enumeration/Fuzzing (legitime, wiederholte 404 auf
                         wenige Pfade — z.B. Bot-Endpoints — fallen dadurch NICHT auf).
@@ -47,7 +49,9 @@ def evaluate_security(sec: dict, cfg) -> "list[Signal]":
     Erwartetes Schema:
       {
         "total_requests": int,
-        "suspicious": {"count": int, "paths": {path: count}, "ips": {ip: count}},
+        "suspicious": {"count": int, "ip_count": int,
+                       "answered": {"count": int, "paths": {path: count}, "ips": {ip: count},
+                                    "statuses": {status: count}}},
         "by_ip": {ip: {"total": int, "c4xx": int, "auth_fail": int, "distinct_paths": int}},
       }
     """
@@ -57,16 +61,18 @@ def evaluate_security(sec: dict, cfg) -> "list[Signal]":
 
     win = getattr(cfg, "window_hours", 6.0)
 
-    # 1) Verdächtige Pfade (Scanner-/Exploit-Signaturen).
-    susp = sec.get("suspicious") or {}
+    # 1) Verdächtige Pfade (Scanner-/Exploit-Signaturen), auf die es etwas anderes als 404 gab.
+    susp = (sec.get("suspicious") or {}).get("answered") or {}
     susp_count = int(susp.get("count", 0))
     if susp_count >= cfg.security_min_suspicious:
-        top_paths = "; ".join(list((susp.get("paths") or {}).keys())[:5]) or "—"
-        top_ips = ", ".join(list((susp.get("ips") or {}).keys())[:5]) or "unbekannt"
+        top_paths = "; ".join(sorted(list(susp.get("paths") or {})[:5])) or "—"
+        top_ips = ", ".join(sorted(list(susp.get("ips") or {})[:5])) or "unbekannt"
+        # sortiert: die Reihenfolge der Buckets darf keine neue Signatur (= neuen Alarm) ergeben
+        statuses = ", ".join(f"HTTP {s}" for s in sorted(susp.get("statuses") or {})) or "unbekannt"
         signals.append(Signal(
             "suspicious_requests", "high",
-            f"{susp_count} verdächtige Scan-/Exploit-Aufrufe im {win:g}h-Fenster "
-            f"(z.B. {top_paths}). Quell-IP(s): {top_ips}."))
+            f"{susp_count} Scan-/Exploit-Aufrufe im {win:g}h-Fenster NICHT mit 404 beantwortet "
+            f"(Antwort: {statuses}; z.B. {top_paths}). Quell-IP(s): {top_ips}."))
 
     # 2)/3) Pro Quell-IP: Enumeration (viele 4xx über viele Pfade) und Auth-Brute-Force.
     by_ip = sec.get("by_ip") or {}

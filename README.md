@@ -53,7 +53,7 @@ False-Positives niedrig.
 | `ingestion_stopped` | high | gesamt 0 Logs → Pipeline evtl. tot |
 | `index_silent` | high | ein Index verstummt, während andere weiterloggen (Teil-Ausfall). **Familien-bewusst**: Data-Stream-Backing-Indizes (`.ds-…-000001/-000002`) UND klassische datierte Indizes (`…-2026.06` monatlich / `…-2026.06.11` täglich) werden auf ihre Familie kollabiert — ein reiner Rollover (alte Index → 0, neue aktiv) löst also KEINEN Fehlalarm mehr aus; gemeldet wird der Familien-Name |
 | `heartbeat_missing` | high | ein Dienst hat in den letzten N min KEIN Lebenszeichen geschrieben (vermutlich tot/hängend) — pro Dienst, genauer als Index-Stille |
-| `suspicious_requests` | high | Aufrufe auf bekannte Scanner-/Exploit-Pfade (`.env`, `wp-login`, `phpMyAdmin`, `/.git`, Pfad-Traversal, `.php` gegen die .NET-API …), die mit 4xx/5xx enden — jemand klopft die API ab |
+| `suspicious_requests` | high | Aufrufe auf bekannte Scanner-/Exploit-Pfade (`.env`, `wp-login`, `phpMyAdmin`, `/.git`, Pfad-Traversal, `.php` gegen die .NET-API …), die **nicht mit 404** beantwortet wurden — dort liegt womöglich etwas. Scans, die nur 404 bekommen, lösen keinen Alarm aus; ihre Zahl steht einmal am Tag im Tagesbericht (mit der Alles-in-Ordnung-Meldung, sonst allein) |
 | `api_scan` | high | eine einzelne Quell-IP erzeugt viele 4xx über viele **verschiedene** Pfade → Pfad-Enumeration/Fuzzing. Die Pfadzahl zählt nur Pfade **mit** 4xx (ein legitimer Client, der viele Endpunkte bedient und nur auf einem 4xx sammelt, ist kein Scanner), und **ausgehende** HttpClient-Logs der App (`System.Net.Http.*`, tragen den Upstream-Statuscode + die IP des umgebenden Requests) sind komplett ausgeschlossen (`SECURITY_EXCLUDE_LOGGER_PREFIXES`) |
 | `auth_bruteforce` | high | eine Quell-IP sammelt viele abgelehnte Auth-Antworten (401/403) → möglicher Brute-Force/Credential-Stuffing |
 | `linux_ssh_bruteforce` | high | viele fehlgeschlagene SSH-Logins („Failed password"/„Invalid user") auf einem Host (Filebeat-/journald-Logs, `LINUX_INDICES`) — wird wie die Security-Signale IMMER alarmiert |
@@ -114,7 +114,7 @@ Siehe `.env.example`. Wichtigste Werte:
 | `HEARTBEAT_MAX_STALENESS_MINUTES` | `5` | kein passender Heartbeat in diesem Fenster → `heartbeat_missing`. `0` = Heartbeat-Prüfung aus |
 | `MIN_ERRORS` / `ERROR_SPIKE_FACTOR` | `5` / `3.0` | Spike-Schwellen |
 | `SECURITY_CHECK` | `true` | Security-Heuristik (API-Abklopfen erkennen) an/aus |
-| `SECURITY_MIN_SUSPICIOUS` | `3` | ab so vielen Treffern auf verdächtige Pfade (4xx/5xx) → `suspicious_requests` |
+| `SECURITY_MIN_SUSPICIOUS` | `1` | ab so vielen Aufrufen auf verdächtige Pfade, die nicht mit 404 beantwortet wurden → `suspicious_requests` |
 | `SECURITY_SCAN_MIN_4XX` / `SECURITY_SCAN_MIN_PATHS` | `40` / `15` | `api_scan`: ab so vielen 4xx **und** so vielen verschiedenen 4xx-Pfaden je Quell-IP |
 | `SECURITY_LOGGER_FIELD` / `SECURITY_EXCLUDE_LOGGER_PREFIXES` | `log.logger` / `System.Net.Http.` | Log-Einträge, deren Logger so beginnt, sind **ausgehende** HTTP-Aufrufe der App selbst und zählen in der Security-Wertung nicht als Client-Verhalten (leer = Ausschluss aus) |
 | `SECURITY_AUTH_FAIL_THRESHOLD` | `25` | ab so vielen 401/403 je Quell-IP → `auth_bruteforce` |
@@ -136,7 +136,7 @@ Siehe `.env.example`. Wichtigste Werte:
 | `ES_OUTAGE_NOTICE_HOURS` | `24` | Abstand der Discord-Warnung „Log-Wächter blind", solange der Zyklus eines Targets scheitert (ES nicht erreichbar, unerwartete Ausnahme). Gewarnt wird ab dem **zweiten** gescheiterten Zyklus in Folge, als **eine** Sammelmeldung mit einer Zeile je Elasticsearch; nach der Erholung kommt eine Entwarnung. Die Meldung nennt nur den Grund (z. B. „ES nicht erreichbar (ConnectionError)", „ES HTTP 503"), nie die ES-Adresse — die volle Fehlermeldung steht im Log. Die tägliche „alles in Ordnung"-Meldung bleibt aus, solange ein Target scheitert oder in den letzten 24 h nicht erfolgreich geprüft wurde |
 | `ALLISWELL_ENABLED` / `ALLISWELL_HOUR_UTC` | `true` / `8` | tägliche „alles in Ordnung"-Meldung (Discord) ab dieser Stunde. Sie bleibt aus, solange eine Teilprüfung (Index-Stille, Heartbeat, Security, Linux) nicht läuft. Ab dem zweiten Ausfall in Folge nennt stattdessen ein Lücken-Bericht (Discord und E-Mail, höchstens einer am Tag, ab derselben Stunde, unabhängig von `ALLISWELL_ENABLED`) Target, Prüfung, Dauer und Grund |
 | `SMTP_*` | – | Mailversand (Pflicht außer `DRY_RUN=true`) |
-| `COOLDOWN_HOURS` | `12` | gleiche Auffälligkeit nicht öfter melden (Signatur über die Signal-Details **ohne** die Fenster-Zähler; der Cooldown wird erst gestempelt, wenn mindestens ein Kanal die Zustellung geschafft hat) |
+| `COOLDOWN_HOURS` | `12` | gleiche Auffälligkeit nicht öfter melden, je Signal: kommt ein weiteres Signal dazu, wird nur dieses gemeldet (Signatur über das Signal-Detail **ohne** die Fenster-Zähler; der Cooldown wird erst gestempelt, wenn mindestens ein Kanal die Zustellung geschafft hat) |
 | `DRY_RUN` | `false` | keine Mail, nur loggen (zum Einrichten) |
 | `SELFTEST` | `false` | einmaliger Konfig-Check (Probe + Trockenlauf), dann beenden |
 | `NOTIFY_ON_START` | `false` | einmalige „gestartet"-Mail (Verkabelung testen) |

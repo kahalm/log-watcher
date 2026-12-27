@@ -108,8 +108,9 @@ def test_run_cycle_keeps_es_call_order_and_state_writes(tmp_path):
     assert es.calls == (["aggregate_window"] * 2 + ["per_index_counts"] * 2 + ["count"] * 3
                         + ["security_window", "linux_window", "index_alert"])
     st = state.load_state(cfg.state_file)["targets"]["t"]
-    assert len(st["alerts"]) == 1 and len(st["verdicts"]) == 1 and len(st["seen"]) == 2
-    sig = next(iter(st["alerts"]))
+    assert len(st["alerts"]) == len(METRICS.last_cycle_signals)      # Cooldown je Signal
+    assert len(st["verdicts"]) == 1 and len(st["seen"]) == 2
+    sig = next(iter(st["verdicts"]))
     assert es.alert_doc["signature"] == sig and es.alert_doc["emailed"] is False
     (embed,) = payloads[0]["embeds"]
     assert "Sicherheits-Alarm" in embed["title"]

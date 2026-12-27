@@ -4,7 +4,7 @@ from watcher.es_client import ESClient
 
 
 def _cfg():
-    # Defaults: min_suspicious=3, scan_min_4xx=40, scan_min_paths=15, auth_fail=25
+    # Defaults: min_suspicious=1, scan_min_4xx=40, scan_min_paths=15, auth_fail=25
     return Config()
 
 
@@ -18,17 +18,21 @@ def test_quiet_traffic_no_signal():
 
 def test_suspicious_paths_fire():
     sec = {"total_requests": 1000,
-           "suspicious": {"count": 12, "paths": {"/.env": 4, "/wp-login.php": 8},
-                          "ips": {"45.9.1.2": 12}},
+           "suspicious": {"count": 12, "ip_count": 2,
+                          "answered": {"count": 1, "paths": {"/.env": 1}, "ips": {"45.9.1.2": 1},
+                                       "statuses": {"200": 1}}},
            "by_ip": {}}
     sigs = security.evaluate_security(sec, _cfg())
     assert [s.kind for s in sigs] == ["suspicious_requests"]
     assert sigs[0].severity_hint == "high"
-    assert "45.9.1.2" in sigs[0].detail
+    assert "45.9.1.2" in sigs[0].detail and "HTTP 200" in sigs[0].detail
 
 
-def test_suspicious_below_threshold_quiet():
-    sec = {"total_requests": 1000, "suspicious": {"count": 2, "paths": {"/.env": 2}, "ips": {"x": 2}},
+def test_scan_with_only_404_is_no_alarm():
+    # 27.12.2026: fünf Aufrufe auf /api/.env & Co., alle 404 -> drei HIGH-Pings an einem Nachmittag.
+    sec = {"total_requests": 1000,
+           "suspicious": {"count": 500, "ip_count": 5,
+                          "answered": {"count": 0, "paths": {}, "ips": {}, "statuses": {}}},
            "by_ip": {}}
     assert security.evaluate_security(sec, _cfg()) == []
 
@@ -62,7 +66,7 @@ def test_disabled_via_config():
     os.environ["SECURITY_CHECK"] = "false"
     try:
         c = Config()
-        sec = {"total_requests": 1000, "suspicious": {"count": 99, "paths": {"/.env": 99}, "ips": {"x": 99}},
+        sec = {"total_requests": 1000, "suspicious": {"count": 99, "answered": {"count": 99}},
                "by_ip": {}}
         assert security.evaluate_security(sec, c) == []
     finally:
@@ -79,10 +83,11 @@ def test_parse_security_response():
     resp = {
         "hits": {"total": {"value": 1234}},
         "aggregations": {
-            "suspicious": {"doc_count": 7,
-                           "paths": {"buckets": [{"key": "/.env", "doc_count": 5},
-                                                 {"key": "/wp-login.php", "doc_count": 2}]},
-                           "ips": {"buckets": [{"key": "45.9.1.2", "doc_count": 7}]}},
+            "suspicious": {"doc_count": 7, "ip_count": {"value": 3},
+                           "answered": {"doc_count": 2,
+                                        "paths": {"buckets": [{"key": "/.env", "doc_count": 2}]},
+                                        "ips": {"buckets": [{"key": "45.9.1.2", "doc_count": 2}]},
+                                        "statuses": {"buckets": [{"key": 200, "doc_count": 2}]}}},
             "by_ip": {"buckets": [
                 {"key": "45.9.1.2", "doc_count": 90,
                  "c4xx": {"doc_count": 88}, "auth_fail": {"doc_count": 0},
@@ -93,7 +98,9 @@ def test_parse_security_response():
     out = ESClient._parse_security(resp)
     assert out["total_requests"] == 1234
     assert out["suspicious"]["count"] == 7
-    assert out["suspicious"]["paths"]["/.env"] == 5
+    assert out["suspicious"]["ip_count"] == 3
+    assert out["suspicious"]["answered"] == {"count": 2, "paths": {"/.env": 2}, "ips": {"45.9.1.2": 2},
+                                             "statuses": {"200": 2}}
     assert out["by_ip"]["45.9.1.2"]["c4xx"] == 88
     assert out["by_ip"]["45.9.1.2"]["distinct_paths"] == 60
 
@@ -101,7 +108,8 @@ def test_parse_security_response():
 def test_parse_security_empty():
     out = ESClient._parse_security({"hits": {"total": {"value": 0}}, "aggregations": {}})
     assert out == {"total_requests": 0,
-                   "suspicious": {"count": 0, "paths": {}, "ips": {}},
+                   "suspicious": {"count": 0, "ip_count": 0,
+                               "answered": {"count": 0, "paths": {}, "ips": {}, "statuses": {}}},
                    "by_ip": {}}
 
 
@@ -224,3 +232,14 @@ def test_api_scan_ignored_ip_still_reports_auth_bruteforce():
 def test_scan_ignore_ips_from_yaml_string_is_split():
     cfg = Config().with_overrides({"security_scan_ignore_ips": "10.24.12.12, 10.0.0.1"})
     assert cfg.security_scan_ignore_ips == ["10.24.12.12", "10.0.0.1"]
+
+
+def test_query_counts_every_scan_but_separates_non_404():
+    c = ESClient(_cfg())
+    bodies = []
+    c._search = lambda body, index=None: bodies.append(body) or {}
+    c.security_window("a", "b")
+    agg = bodies[0]["aggs"]["suspicious"]
+    assert "must" not in agg["filter"]["bool"]          # 2xx auf /.env darf nicht vorab herausfallen
+    assert agg["aggs"]["answered"]["filter"] == {
+        "bool": {"must_not": [{"term": {"http.response.status_code": 404}}]}}

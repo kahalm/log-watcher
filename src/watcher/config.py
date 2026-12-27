@@ -170,8 +170,9 @@ class Config:
     # Wertet HTTP-Zugriffslogs (Requests mit Statuscode) des Fensters aus. Feuert „große
     # Warnungen" (high) bei Scanner-/Exploit-Pfaden, Pfad-Enumeration und Auth-Brute-Force.
     security_check: bool = field(default_factory=lambda: _bool("SECURITY_CHECK", True))
-    # Mindestzahl Treffer auf verdächtige Pfade (s. security_path_tokens), ab der gewarnt wird.
-    security_min_suspicious: int = field(default_factory=lambda: _int("SECURITY_MIN_SUSPICIOUS", 3))
+    # Ab so vielen Aufrufen auf verdächtige Pfade (s. security_path_tokens), die NICHT mit 404 beantwortet
+    # wurden, wird gewarnt. Reine 404-Scans stehen nur im Tagesbericht.
+    security_min_suspicious: int = field(default_factory=lambda: _int("SECURITY_MIN_SUSPICIOUS", 1))
     # Pfad-Enumeration: ab so vielen 4xx UND so vielen VERSCHIEDENEN Pfaden je Quell-IP.
     # (Hohe Pfad-Vielfalt unterscheidet einen Scan von legitimen, wiederholten 404 auf wenige Endpunkte.)
     security_scan_min_4xx: int = field(default_factory=lambda: _int("SECURITY_SCAN_MIN_4XX", 40))

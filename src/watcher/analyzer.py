@@ -49,7 +49,8 @@ _SYSTEM = (
     "Message-Templates und ggf. einige bereits REDIGIERTE Beispiel-Logzeilen (PII/Secrets entfernt). "
     "Sicherheitssignale (suspicious_requests, api_scan, auth_bruteforce) bedeuten, dass ein Client die "
     "API systematisch abklopft (Scanner-Pfade, Pfad-Enumeration, Brute-Force) — das ist IMMER auffällig "
-    "(anomalous=true, severity=high); nenne in der Empfehlung das Blocken der Quell-IP."
+    "(anomalous=true, severity=high). suspicious_requests heißt: ein Scanner-Pfad bekam eine andere "
+    "Antwort als 404; empfiehl zuerst zu prüfen, was dort ausgeliefert wurde."
 )
 
 

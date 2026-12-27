@@ -198,8 +198,8 @@ class ESClient:
         """Aggregiert HTTP-Zugriffslogs des Fensters für die Security-Heuristik.
 
         Scope: Dokumente mit vorhandenem Statuscode-Feld (= Zugriffslogs, vgl. `request`-Tag).
-        Liefert {total_requests, suspicious:{count,paths,ips}, by_ip:{ip:{total,c4xx,auth_fail,
-        distinct_paths}}}. Bei 400 (Feld nicht aggregierbar) leeres Ergebnis statt Zyklus-Abbruch;
+        Liefert {total_requests, suspicious:{count,ip_count,answered:{count,paths,ips,statuses}},
+        by_ip:{ip:{total,c4xx,auth_fail,distinct_paths}}}; `answered` = nicht mit 404 beantwortet. Bei 400 (Feld nicht aggregierbar) leeres Ergebnis statt Zyklus-Abbruch;
         alle anderen Fehler werden weitergereicht.
         """
         from .security import DEFAULT_PATH_TOKENS
@@ -235,17 +235,20 @@ class ESClient:
             },
         }
         if suspicious_should:
-            # Treffer zusätzlich auf 4xx/5xx einschränken: ein echtes „Abklopfen" trifft Pfade,
-            # die es auf dieser API nicht gibt (→ 404). So matchen legitime Endpoints, die zufällig
-            # ein Token als Teilstring enthalten (z.B. .../config), nicht (die antworten 2xx).
+            # Alle Aufrufe auf Scanner-Pfade zählen, die NICHT mit 404 beantworteten getrennt: 404 heißt,
+            # der Scanner bekam nichts (nur Tagesbericht). Jede andere Antwort ist ein Alarm.
             aggs["suspicious"] = {
-                "filter": {"bool": {
-                    "must": [{"range": {status_f: {"gte": 400}}}],
-                    "should": suspicious_should, "minimum_should_match": 1,
-                }},
+                "filter": {"bool": {"should": suspicious_should, "minimum_should_match": 1}},
                 "aggs": {
-                    "paths": {"terms": {"field": path_f, "size": 10}},
-                    "ips": {"terms": {"field": ip_f, "size": 10}},
+                    "ip_count": {"cardinality": {"field": ip_f}},
+                    "answered": {
+                        "filter": {"bool": {"must_not": [{"term": {status_f: 404}}]}},
+                        "aggs": {
+                            "paths": {"terms": {"field": path_f, "size": 10}},
+                            "ips": {"terms": {"field": ip_f, "size": 10}},
+                            "statuses": {"terms": {"field": status_f, "size": 10}},
+                        },
+                    },
                 },
             }
         query = {"bool": {"filter": [self._range(start_iso, end_iso), {"exists": {"field": status_f}}]}}
@@ -270,20 +273,29 @@ class ESClient:
                 raise
             log.warning("security_window reduziert (Feld nicht aggregierbar?): %s", e)
             self.field_error = f"ES HTTP {e.status}"
-            return {"total_requests": 0, "suspicious": {"count": 0, "paths": {}, "ips": {}}, "by_ip": {}}
+            return {"total_requests": 0, "suspicious": self._parse_suspicious({}), "by_ip": {}}
         return self._parse_security(resp)
+
+    @staticmethod
+    def _parse_suspicious(agg: dict) -> dict:
+        answered = agg.get("answered", {})
+
+        def buckets(name: str) -> dict:
+            return {str(b["key"]): b["doc_count"] for b in answered.get(name, {}).get("buckets", [])}
+
+        return {
+            "count": int(agg.get("doc_count", 0)),
+            "ip_count": int(agg.get("ip_count", {}).get("value", 0)),
+            "answered": {"count": int(answered.get("doc_count", 0)), "paths": buckets("paths"),
+                         "ips": buckets("ips"), "statuses": buckets("statuses")},
+        }
 
     @staticmethod
     def _parse_security(resp: dict) -> dict:
         aggs = resp.get("aggregations", {})
         total = resp.get("hits", {}).get("total", {})
         total_count = total.get("value", 0) if isinstance(total, dict) else (total or 0)
-        susp_agg = aggs.get("suspicious", {})
-        suspicious = {
-            "count": int(susp_agg.get("doc_count", 0)),
-            "paths": {str(b["key"]): b["doc_count"] for b in susp_agg.get("paths", {}).get("buckets", [])},
-            "ips": {str(b["key"]): b["doc_count"] for b in susp_agg.get("ips", {}).get("buckets", [])},
-        }
+        suspicious = ESClient._parse_suspicious(aggs.get("suspicious", {}))
         by_ip = {}
         for b in aggs.get("by_ip", {}).get("buckets", []):
             auth_fail = int(b.get("auth_fail", {}).get("doc_count", 0))

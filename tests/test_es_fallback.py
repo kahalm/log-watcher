@@ -196,7 +196,8 @@ def test_exhausted_ladder_raises_instead_of_zero_window():
 @pytest.mark.parametrize("call, empty", [
     (lambda c: c.per_index_counts("a", "b"), {}),
     (lambda c: c.security_window("a", "b"),
-     {"total_requests": 0, "suspicious": {"count": 0, "paths": {}, "ips": {}}, "by_ip": {}}),
+     {"total_requests": 0, "suspicious": {"count": 0, "ip_count": 0,
+                               "answered": {"count": 0, "paths": {}, "ips": {}, "statuses": {}}}, "by_ip": {}}),
     (lambda c: c.linux_window("a", "b", "z"), {"hosts": {}, "baseline_hosts": {}}),
 ], ids=["per_index_counts", "security_window", "linux_window"])
 def test_400_keeps_reduced_result(call, empty):

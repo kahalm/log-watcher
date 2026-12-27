@@ -348,8 +348,14 @@ def run_cycle(cfg: Config, es: ESClient, now: datetime) -> dict:
     # Signatur aus den ROHEN Details bilden — VOR dem Redigieren. Sonst kollabieren
     # verschiedene Angreifer-IPs auf dieselbe Signatur (beide werden zu "<ip>") und der
     # zweite Angreifer läuft still in den 12h-Cooldown des ersten, inklusive dessen
-    # gecachtem LLM-Verdict.
-    sig = state.signature(signals)
+    # gecachtem LLM-Verdict. Der Cooldown gilt je Signal: über die Kombination gehasht, war derselbe
+    # Vorfall ein neuer, sobald ein zweites Signal dazukam oder wegfiel. Beurteilt und gemeldet
+    # werden nur die Signale, die nicht schon gemeldet sind.
+    cooldown_s = cfg.cooldown_hours * 3600
+    fresh = [(s, one) for s in signals
+             if not state.in_cooldown(st, cfg.name, one := state.signature([s]), cooldown_s, now_ts)]
+    new_signals = [s for s, _ in fresh]
+    sig = state.signature(new_signals)
 
     # Signal-Details erst hier redigieren — danach geht nichts mehr an LLM/Mail/Discord/ES
     # vorbei. Ohne das gingen die Roh-Client-IPs aus security.py trotz SCRUB_PII=true raus.
@@ -368,28 +374,31 @@ def run_cycle(cfg: Config, es: ESClient, now: datetime) -> dict:
         return {**summary, "result": "quiet"}
 
     log.info("Regel-Gate ausgelöst: %s", [s.kind for s in signals])
-    if state.in_cooldown(st, cfg.name, sig, cfg.cooldown_hours * 3600, now_ts):
+    if not fresh:
         state.save_state(cfg.state_file, st)
         METRICS.inc("suppressed_total")
-        log.info("Unterdrückt (Cooldown aktiv für Signatur %s).", sig)
+        log.info("Unterdrückt (Cooldown aktiv für alle Signale).")
         return {**summary, "result": "suppressed"}
 
-    assessment = assess_cached(cfg, es, st, sig, now, current, baseline, signals)
+    assessment = assess_cached(cfg, es, st, sig, now, current, baseline, new_signals)
     log.info("Beurteilung: anomalous=%s severity=%s llm=%s",
              assessment.get("anomalous"), assessment.get("severity"), assessment.get("llm_used"))
 
     if not assessment.get("anomalous"):
         # Auch "nicht auffällig" merken -> kein erneuter LLM-Call für dasselbe Muster im Cooldown.
-        state.save_state(cfg.state_file, state.record_alert(st, cfg.name, sig, now_ts))
+        for _, one in fresh:
+            state.record_alert(st, cfg.name, one, now_ts)
+        state.save_state(cfg.state_file, st)
         return {**summary, "result": "not_anomalous"}
 
-    _emailed, delivered = deliver(cfg, es, now, sig, assessment, current, baseline, signals)
+    _emailed, delivered = deliver(cfg, es, now, sig, assessment, current, baseline, new_signals)
     METRICS.inc("alerts_total")
     # Cooldown nur stempeln, wenn wirklich jemand benachrichtigt wurde. Sonst würde ein
     # transienter SMTP-/Webhook-Ausfall den Alarm für COOLDOWN_HOURS still verschlucken —
     # bei stabilem Detail (heartbeat_missing) auch in allen Folgezyklen.
     if delivered:
-        state.record_alert(st, cfg.name, sig, now_ts)
+        for _, one in fresh:
+            state.record_alert(st, cfg.name, one, now_ts)
     else:
         log.error("Kein Alert-Kanal erfolgreich — Cooldown NICHT gesetzt, nächster Zyklus versucht es erneut.")
     state.save_state(cfg.state_file, st)
@@ -791,7 +800,42 @@ def _maybe_gap_report(glob: Config, targets, st: dict, now: datetime) -> None:
     state.save_state(glob.state_file, st)
 
 
-def _maybe_alliswell(glob: Config, targets, st: dict, now: datetime) -> None:
+def _scan_summary(clients, now: datetime) -> "str | None":
+    """Scanner-Aufrufe der letzten 24 h je Target („“ = keine). None: Abfrage gescheitert, später erneut."""
+    lines = []
+    for cfg, es in clients:
+        if not cfg.security_check:
+            continue
+        try:
+            susp = es.security_window(_iso(now - timedelta(hours=24)), _iso(now))["suspicious"]
+        except ESError as e:
+            log.warning("Scan-Bericht übersprungen (ES-Fehler): %s", e)
+            return None
+        if susp["count"]:
+            answered = susp["answered"]["count"]
+            result = f"{answered} davon NICHT mit 404 beantwortet" if answered else "alle mit 404 beantwortet"
+            lines.append(f"> **{_names_md([cfg.name])}**: {susp['count']} Aufruf(e) von {susp['ip_count']} IP(s), {result}")
+    return "🔎 Scanner-Aufrufe der letzten 24 h:\n" + "\n".join(lines) if lines else ""
+
+
+def _maybe_daily_report(glob: Config, clients, st: dict, now: datetime) -> None:
+    """Einmal am Tag ab ALLISWELL_HOUR_UTC: All-is-well-Meldung samt Scan-Zeilen. Bleibt sie aus (Alarm in den
+    letzten 24 h, Prüfung gestört), gehen die Scan-Zeilen allein raus — sonst nennt sie niemand."""
+    today = now.date().isoformat()
+    due = bool(glob.discord_webhook_url) and now.hour >= glob.alliswell_hour and st.get("last_scan_report") != today
+    scans = _scan_summary(clients, now) if due else None
+    before = st.get("last_alliswell")
+    _maybe_alliswell(glob, [cfg for cfg, _ in clients], st, now, extra=scans or "")
+    if scans is None:
+        return
+    sent_along = st.get("last_alliswell") != before
+    if scans and not sent_along and not _notify(glob, "Scan-Bericht", scans):
+        return
+    st["last_scan_report"] = today
+    state.save_state(glob.state_file, st)
+
+
+def _maybe_alliswell(glob: Config, targets, st: dict, now: datetime, extra: str = "") -> None:
     if not glob.alliswell_enabled or not glob.discord_webhook_url:
         return
     # Kein „alles in Ordnung“, wenn der Bewerter nicht arbeitet: die Meldung sagt „ich habe
@@ -824,6 +868,8 @@ def _maybe_alliswell(glob: Config, targets, st: dict, now: datetime) -> None:
         log.info("All-is-well unterdrueckt: Teilpruefungen ausgefallen: %s", partial)
         return
     msg = f"🕗 Zwei Uhr und alles in Ordnung!\n> {_ALLISWELL_QUOTE}\n\n✅ Keine Auffälligkeiten in den letzten 24 h."
+    if extra:
+        msg += f"\n\n{extra}"
     # Tagesmarker nur nach Zustellung: scheitert Discord um 08:00 kurz, versucht es der nächste
     # Zyklus erneut, statt den Tag stumm abzuhaken (der Wächter wirkte sonst tot).
     if not _notify(glob, "All-is-well-Meldung", msg):
@@ -924,7 +970,7 @@ def main() -> int:
             _maybe_llm_outage_warning(glob, shared_st, cycle_now)
             _maybe_cycle_outage_warning(glob, [cfg for cfg, _ in clients], shared_st, cycle_now)
             _maybe_gap_report(glob, [cfg for cfg, _ in clients], shared_st, cycle_now)
-            _maybe_alliswell(glob, [cfg for cfg, _ in clients], shared_st, cycle_now)
+            _maybe_daily_report(glob, clients, shared_st, cycle_now)
         except Exception:
             log.exception("Digest/All-is-well fehlgeschlagen")
         METRICS.mark_cycle(time.time())
