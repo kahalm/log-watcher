@@ -74,6 +74,19 @@ class ESClient:
     def _range(self, start_iso: str, end_iso: str) -> dict:
         return {"range": {self.cfg.timestamp_field: {"gte": start_iso, "lt": end_iso}}}
 
+    def _window_query(self, start_iso: str, end_iso: str) -> dict:
+        """Zeitfenster ohne die erwarteten HTTP-Fehler aus `error_ignore_requests`."""
+        from .config import parse_ignore_request
+        cfg = self.cfg
+        rng = self._range(start_iso, end_iso)
+        ignored = [p for p in map(parse_ignore_request, getattr(cfg, "error_ignore_requests", None) or []) if p]
+        if not ignored:
+            return rng
+        return {"bool": {"filter": [rng], "must_not": [
+            {"bool": {"filter": [{"term": {cfg.security_status_field: status}},
+                                 {"prefix": {cfg.security_path_field: {"value": prefix}}}]}}
+            for status, prefix in ignored]}}
+
     def aggregate_window(self, start_iso: str, end_iso: str) -> dict:
         """Aggregate für ein Zeitfenster: {total, levels, error_messages}.
 
@@ -82,7 +95,7 @@ class ESClient:
         weiterreichen; scheitert auch die Gesamtzahl mit 400, ESError statt Null-Fenster.
         """
         cfg = self.cfg
-        q = self._range(start_iso, end_iso)
+        q = self._window_query(start_iso, end_iso)
         all_err_levels = cfg.error_levels + cfg.warn_levels
 
         by_index = {"by_index": {"terms": {"field": "_index", "size": 50}}}
@@ -130,7 +143,7 @@ class ESClient:
         body = {
             "size": max(0, size),
             "query": {"bool": {
-                "must": [{"range": {cfg.timestamp_field: {"gte": start_iso, "lt": end_iso}}}],
+                "must": [self._window_query(start_iso, end_iso)],
                 "filter": [{"terms": {cfg.level_field: cfg.error_levels}}],
             }},
             "sort": [{cfg.timestamp_field: {"order": "desc"}}],

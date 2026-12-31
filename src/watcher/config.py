@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+import re
 from dataclasses import dataclass, field
 
 
@@ -163,6 +164,10 @@ class Config:
     # Count (aktuell UND Vorfenster) abgezogen. Erfordert ein korrekt aggregierbares
     # message_field (bei ECS-Logs: labels.MessageTemplate). Leer = nichts ignorieren.
     warn_spike_ignore: list = field(default_factory=lambda: _list("WARN_SPIKE_IGNORE", ""))
+    # Erwartete HTTP-Fehler, die weder als Fehler zählen noch als Beispielzeile ans LLM gehen:
+    # "<Status> <Pfad-Präfix>", z.B. "503 /api/live-boards/" (Lichess drosselt, die API antwortet
+    # absichtlich 503; Fall 31.12.2026). Status UND Präfix müssen passen. Nur pro Target setzen (Dev).
+    error_ignore_requests: list = field(default_factory=lambda: _list("ERROR_IGNORE_REQUESTS", ""))
     alert_on_new_signatures: bool = field(default_factory=lambda: _bool("ALERT_ON_NEW_SIGNATURES", True))
     ingestion_drop_check: bool = field(default_factory=lambda: _bool("INGESTION_DROP_CHECK", True))
 
@@ -348,6 +353,9 @@ class Config:
 
     def validate(self) -> "list[str]":
         errs = list(self._type_errors)
+        for entry in self.error_ignore_requests:
+            if parse_ignore_request(entry) is None:
+                errs.append(f"error_ignore_requests: '{entry}' ist nicht '<Status> /<Pfad-Präfix>'")
         if not self.es_url:
             errs.append("ES_URL fehlt")
         if not self.es_indices:
@@ -360,6 +368,14 @@ class Config:
             elif self.smtp_host and not (self.smtp_from and self.smtp_to):
                 errs.append("SMTP_HOST gesetzt, aber SMTP_FROM/SMTP_TO fehlen.")
         return errs
+
+
+def parse_ignore_request(entry) -> "tuple[int, str] | None":
+    """"503 /api/live-boards/" -> (503, "/api/live-boards/"); None bei falscher Form."""
+    parts = str(entry).split(None, 1)
+    if len(parts) != 2 or not re.fullmatch(r"[1-5][0-9]{2}", parts[0]) or not parts[1].startswith("/"):
+        return None
+    return int(parts[0]), parts[1].strip()
 
 
 def load_targets() -> "list[Config]":
